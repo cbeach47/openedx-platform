@@ -5,15 +5,20 @@ Tests for import_course_from_xml using the mongo modulestore.
 
 
 import copy
+import shutil
+import tempfile
 from unittest import skip
 from unittest.mock import patch
 from uuid import uuid4
 
 import ddt
+import pytest
 from django.conf import settings
 from django.core.files.storage import storages
 from django.test.client import Client
 from django.test.utils import override_settings
+from openedx_learning.api import COMPETENCY_CRITERIA_FILE_NAME
+from path import Path as path
 from storages.backends.s3boto3 import S3Boto3Storage
 
 from common.djangoapps.util.storage import resolve_storage_backend
@@ -360,3 +365,54 @@ class ContentStoreImportTest(ModuleStoreTestCase):
         )
         self.assertEqual(storage.__class__.__name__, S3Boto3Storage.__name__)  # noqa: PT009
         self.assertEqual(storage.bucket_name, "bucket_name_test")  # noqa: PT009
+
+
+@override_settings(CONTENTSTORE=TEST_DATA_CONTENTSTORE, SEARCH_ENGINE=None)
+@patch('xmodule.modulestore.xml_importer.import_competency_criteria_for_course')
+class CompetencyCriteriaImportHookTest(ModuleStoreTestCase):
+    """
+    Tests that the course import passes the export's competency criteria file to openedx-core.
+    """
+
+    def setUp(self):
+        super().setUp()
+        # block_structure.update_course_in_cache cannot succeed in tests, as it needs to be run async on an lms worker
+        task_patcher = patch('openedx.core.djangoapps.content.block_structure.tasks.update_course_in_cache_v2')
+        task_patcher.start()
+        self.addCleanup(task_patcher.stop)
+
+    def _import_course_with_criteria_file(self, target_id, contents):
+        """
+        Import a copy of test_import_course that has `contents` as its competency criteria file, or none if None.
+        """
+        data_root = path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, data_root, ignore_errors=True)
+        shutil.copytree(path(TEST_DATA_DIR) / 'test_import_course', data_root / 'test_import_course')
+        if contents is not None:
+            (data_root / 'test_import_course' / COMPETENCY_CRITERIA_FILE_NAME).write_bytes(contents)
+        import_course_from_xml(
+            self.store,
+            self.user.id,
+            data_root,
+            ['test_import_course'],
+            target_id=target_id,
+            create_if_not_present=True,
+            do_import_static=False,
+        )
+
+    def test_criteria_file_is_passed_with_the_destination_key(self, mock_import):
+        target_id = self.store.make_course_key('edX', 'criteria_destination', '2026_Run')  # not the source's key
+        contents = b'{"version": 1, "competencies": []}'
+        self._import_course_with_criteria_file(target_id, contents)
+        mock_import.assert_called_once_with(target_id, contents)
+
+    def test_no_criteria_file_means_no_call(self, mock_import):
+        target_id = self.store.make_course_key('edX', 'criteria_destination', '2026_Run')
+        self._import_course_with_criteria_file(target_id, None)
+        mock_import.assert_not_called()
+
+    def test_an_error_from_the_criteria_import_fails_the_course_import(self, mock_import):
+        mock_import.side_effect = RuntimeError('boom')
+        target_id = self.store.make_course_key('edX', 'criteria_destination', '2026_Run')
+        with pytest.raises(RuntimeError, match='boom'):
+            self._import_course_with_criteria_file(target_id, b'{"version": 1, "competencies": []}')

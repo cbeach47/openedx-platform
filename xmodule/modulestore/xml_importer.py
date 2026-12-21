@@ -36,6 +36,7 @@ from opaque_keys.edx.keys import UsageKey
 from opaque_keys.edx.locator import LibraryLocator
 from openedx_events.content_authoring.data import CourseData
 from openedx_events.content_authoring.signals import COURSE_IMPORT_COMPLETED
+from openedx_learning.api import COMPETENCY_CRITERIA_FILE_NAME, import_competency_criteria_for_course
 from path import Path as path
 from xblock.core import XBlockMixin
 from xblock.fields import Reference, ReferenceList, ReferenceValueDict, Scope
@@ -501,6 +502,13 @@ class ImportManager:
                 # pylint: disable=raise-missing-from
                 raise BlockFailedToImport(leftover.display_name, leftover.location)  # noqa: B904
 
+    def import_competency_criteria(self, data_path, dest_id):
+        """
+        Imports the competency criteria file of the exported courselike, if it has one.
+
+        Does nothing by default. Subclasses that import competency criteria override it.
+        """
+
     def post_course_import(self, dest_id):
         """
         Tasks that need to triggered after a course is imported.
@@ -546,6 +554,10 @@ class ImportManager:
                     logging.info(f'Course import {dest_id}: No tags.csv file present.')
                 except ValueError as e:
                     logging.info(f'Course import {dest_id}: {str(e)}')
+
+            # Outside the tags.csv try/except, so an error from it fails the import. Must not run
+            # inside a database transaction: openedx-core opens a durable one per competency.
+            self.import_competency_criteria(data_path, dest_id)
             self.post_course_import(dest_id)
             yield courselike
 
@@ -674,6 +686,18 @@ class CourseImportManager(ImportManager):
         """
         csv_path = path(data_path) / 'tags.csv'
         import_course_tags_from_csv(csv_path, dest_id)
+
+    def import_competency_criteria(self, data_path, dest_id):
+        """
+        Passes the raw bytes of the export's competency criteria file to openedx-core.
+
+        Does nothing, and logs nothing, if the export has no such file. Any error from
+        openedx-core propagates and fails the course import.
+        """
+        criteria_path = path(data_path) / COMPETENCY_CRITERIA_FILE_NAME
+        if not criteria_path.isfile():
+            return
+        import_competency_criteria_for_course(dest_id, criteria_path.read_bytes())
 
     def post_course_import(self, dest_id):
         """
