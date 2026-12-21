@@ -504,7 +504,7 @@ class ImportManager:
 
     def import_competency_criteria(self, data_path, dest_id):
         """
-        Imports the competency criteria file of the exported courselike, if it has one.
+        Imports the export's competency criteria file, if it has one.
 
         Does nothing by default. Subclasses that import competency criteria override it.
         """
@@ -555,8 +555,8 @@ class ImportManager:
                 except ValueError as e:
                     logging.info(f'Course import {dest_id}: {str(e)}')
 
-            # Outside the tags.csv try/except, so an error from it fails the import. Must not run
-            # inside a database transaction: openedx-core opens a durable one per competency.
+            # Kept outside the tags.csv try/except so an error here fails the import, and outside any
+            # database transaction because openedx-core uses a durable one per competency.
             self.import_competency_criteria(data_path, dest_id)
             self.post_course_import(dest_id)
             yield courselike
