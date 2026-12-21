@@ -17,7 +17,15 @@ from django.conf import settings
 from django.core.files.storage import storages
 from django.test.client import Client
 from django.test.utils import override_settings
-from openedx_learning.api import COMPETENCY_CRITERIA_FILE_NAME
+from openedx_catalog import api as catalog_api
+from openedx_learning.api import (
+    COMPETENCY_CRITERIA_FILE_NAME,
+    associate_competency_criterion,
+    create_competency_taxonomy,
+)
+from openedx_learning.models_api import CompetencyCriteriaGroup, CompetencyCriterion, RuleType
+from openedx_tagging.api import add_tag_to_taxonomy
+from openedx_tagging.models import ObjectTag
 from path import Path as path
 from storages.backends.s3boto3 import S3Boto3Storage
 
@@ -27,6 +35,8 @@ from xmodule.exceptions import NotFoundError
 from xmodule.modulestore import ModuleStoreEnum
 from xmodule.modulestore.django import modulestore
 from xmodule.modulestore.tests.django_utils import ModuleStoreTestCase
+from xmodule.modulestore.tests.factories import BlockFactory, CourseFactory
+from xmodule.modulestore.xml_exporter import export_course_to_xml
 from xmodule.modulestore.xml_importer import import_course_from_xml
 
 TEST_DATA_CONTENTSTORE = copy.deepcopy(settings.CONTENTSTORE)
@@ -416,3 +426,120 @@ class CompetencyCriteriaImportHookTest(ModuleStoreTestCase):
         target_id = self.store.make_course_key('edX', 'criteria_destination', '2026_Run')
         with pytest.raises(RuntimeError, match='boom'):
             self._import_course_with_criteria_file(target_id, b'{"version": 1, "competencies": []}')
+
+
+@override_settings(CONTENTSTORE=TEST_DATA_CONTENTSTORE, SEARCH_ENGINE=None)
+class CompetencyCriteriaImportTest(ModuleStoreTestCase):
+    """
+    Tests that a course export's competency criteria come back through the real course import, without mocking
+    the criteria import.
+    """
+    RULE_PAYLOAD = {'op': 'gte', 'value': 0.75, 'scale': 'percent'}
+
+    def setUp(self):
+        super().setUp()
+        # block_structure.update_course_in_cache cannot succeed in tests, as it needs to be run async on an lms worker
+        task_patcher = patch('openedx.core.djangoapps.content.block_structure.tasks.update_course_in_cache_v2')
+        task_patcher.start()
+        self.addCleanup(task_patcher.stop)
+
+    def _create_course_with_run(self, course):
+        """
+        Create the CourseRun row that signals would create, as they are disabled in ModuleStoreTestCase.
+        """
+        return catalog_api.create_course_run_for_modulestore_course_with(course.id, title=course.display_name)
+
+    def _export_source_course(self):
+        """
+        Create a source course with two rules on its two sequentials, export it, and return the export's root.
+
+        Sets `self.source`, `self.tag` and `self.sequentials`.
+        """
+        self.source = CourseFactory.create(org='CriteriaOrg', number='source', run='2026_Run')
+        self._create_course_with_run(self.source)
+        chapter = BlockFactory.create(parent_location=self.source.location, category='chapter')
+        self.sequentials = [
+            BlockFactory.create(parent_location=chapter.location, category='sequential') for _ in range(2)
+        ]
+        taxonomy = create_competency_taxonomy(name='Competencies')
+        self.tag = add_tag_to_taxonomy(taxonomy, 'Critical Thinking')
+        first = associate_competency_criterion(
+            self.tag.id,
+            str(self.sequentials[0].location),
+            rule_type_override=RuleType.GRADE,
+            rule_payload_override=self.RULE_PAYLOAD,
+        )
+        associate_competency_criterion(
+            self.tag.id,
+            str(self.sequentials[1].location),
+            group_id=first.group_id,
+            rule_type_override=RuleType.GRADE,
+            rule_payload_override=self.RULE_PAYLOAD,
+        )
+        export_root = path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, export_root, ignore_errors=True)
+        export_course_to_xml(self.store, contentstore(), self.source.id, export_root, 'exported')
+        return export_root
+
+    def _import_export(self, export_root, target_id):
+        """
+        Import the export into the course `target_id`, and return the messages the criteria import logged.
+        """
+        with self.assertLogs('openedx_learning.applets.cbe.api', 'INFO') as logs:
+            import_course_from_xml(
+                self.store,
+                self.user.id,
+                export_root,
+                ['exported'],
+                target_id=target_id,
+                create_if_not_present=True,
+                do_import_static=False,
+            )
+        return [record.getMessage() for record in logs.records]
+
+    def test_import_into_a_new_course_run_adds_its_rules(self):
+        export_root = self._export_source_course()
+        # An empty course with its own CourseRun, the state Studio leaves after "New course".
+        destination = CourseFactory.create(org='CriteriaOrg', number='destination', run='2026_Run')
+        destination_run = self._create_course_with_run(destination)
+
+        messages = self._import_export(export_root, destination.id)
+
+        rules = CompetencyCriterion.objects.filter(group__parent__course=destination_run).order_by(
+            'object_tag__object_id'
+        )
+        assert [(c.object_tag.object_id, c.rule_type_override, c.rule_payload_override) for c in rules] == sorted(
+            (
+                str(destination.id.make_usage_key('sequential', sequential.location.block_id)),
+                'Grade',
+                self.RULE_PAYLOAD,
+            )
+            for sequential in self.sequentials
+        )
+        assert len({c.group_id for c in rules}) == 1
+        assert messages == [
+            f'Imported competency criteria into {destination.id}: created 1 groups below the course level and 2 rules, '
+            'skipped 0 competencies.',
+        ]
+
+    def test_reimporting_its_own_export_keeps_the_rules(self):
+        export_root = self._export_source_course()
+        sequential_ids = [str(sequential.location) for sequential in self.sequentials]
+
+        def snapshot():
+            return (
+                list(CompetencyCriterion.objects.order_by('pk').values()),
+                list(CompetencyCriteriaGroup.objects.order_by('pk').values()),
+                list(ObjectTag.objects.filter(object_id__in=sequential_ids).order_by('pk').values_list('id', flat=True)),
+            )
+
+        before = snapshot()
+        assert len(before[0]) == 2
+        messages = self._import_export(export_root, self.source.id)
+
+        assert snapshot() == before
+        assert messages == [
+            f'Competency {self.tag.external_id!r} has no rule to import into {self.source.id}.',
+            f'Imported competency criteria into {self.source.id}: created 0 groups below the course level and 0 rules, '
+            'skipped 0 competencies.',
+        ]
