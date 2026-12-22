@@ -693,6 +693,9 @@ class CourseImportManager(ImportManager):
 
         Does nothing, and logs nothing, if the export has no such file. Any error from
         openedx-core propagates and fails the course import.
+
+        openedx-core imports each competency in its own durable transaction, so the course
+        import must not run inside a database transaction.
         """
         criteria_path = path(data_path) / COMPETENCY_CRITERIA_FILE_NAME
         if not criteria_path.isfile():

@@ -384,13 +384,6 @@ class CompetencyCriteriaImportHookTest(ModuleStoreTestCase):
     Tests that the course import passes the export's competency criteria file to openedx-core.
     """
 
-    def setUp(self):
-        super().setUp()
-        # block_structure.update_course_in_cache cannot succeed in tests, as it needs to be run async on an lms worker
-        task_patcher = patch('openedx.core.djangoapps.content.block_structure.tasks.update_course_in_cache_v2')
-        task_patcher.start()
-        self.addCleanup(task_patcher.stop)
-
     def _import_course_with_criteria_file(self, target_id, contents):
         """
         Import a copy of test_import_course that has `contents` as its competency criteria file, or none if None.
@@ -422,9 +415,10 @@ class CompetencyCriteriaImportHookTest(ModuleStoreTestCase):
         mock_import.assert_not_called()
 
     def test_an_error_from_the_criteria_import_fails_the_course_import(self, mock_import):
-        mock_import.side_effect = RuntimeError('boom')
+        # ValueError, because the tags import's try/except in run_imports would log and swallow it.
+        mock_import.side_effect = ValueError('boom')
         target_id = self.store.make_course_key('edX', 'criteria_destination', '2026_Run')
-        with pytest.raises(RuntimeError, match='boom'):
+        with pytest.raises(ValueError, match='boom'):
             self._import_course_with_criteria_file(target_id, b'{"version": 1, "competencies": []}')
 
 
@@ -438,10 +432,7 @@ class CompetencyCriteriaImportTest(ModuleStoreTestCase):
 
     def setUp(self):
         super().setUp()
-        # block_structure.update_course_in_cache cannot succeed in tests, as it needs to be run async on an lms worker
-        task_patcher = patch('openedx.core.djangoapps.content.block_structure.tasks.update_course_in_cache_v2')
-        task_patcher.start()
-        self.addCleanup(task_patcher.stop)
+        self.export_root = self._export_source_course()
 
     def _create_course_with_run(self, course):
         """
@@ -498,12 +489,11 @@ class CompetencyCriteriaImportTest(ModuleStoreTestCase):
         return [record.getMessage() for record in logs.records]
 
     def test_import_into_a_new_course_run_adds_its_rules(self):
-        export_root = self._export_source_course()
         # An empty course with its own CourseRun, the state Studio leaves after "New course".
         destination = CourseFactory.create(org='CriteriaOrg', number='destination', run='2026_Run')
         destination_run = self._create_course_with_run(destination)
 
-        messages = self._import_export(export_root, destination.id)
+        messages = self._import_export(self.export_root, destination.id)
 
         rules = CompetencyCriterion.objects.filter(group__parent__course=destination_run).order_by(
             'object_tag__object_id'
@@ -523,19 +513,20 @@ class CompetencyCriteriaImportTest(ModuleStoreTestCase):
         ]
 
     def test_reimporting_its_own_export_keeps_the_rules(self):
-        export_root = self._export_source_course()
         sequential_ids = [str(sequential.location) for sequential in self.sequentials]
 
         def snapshot():
             return (
                 list(CompetencyCriterion.objects.order_by('pk').values()),
                 list(CompetencyCriteriaGroup.objects.order_by('pk').values()),
-                list(ObjectTag.objects.filter(object_id__in=sequential_ids).order_by('pk').values_list('id', flat=True)),
+                list(
+                    ObjectTag.objects.filter(object_id__in=sequential_ids).order_by('pk').values_list('id', flat=True)
+                ),
             )
 
         before = snapshot()
         assert len(before[0]) == 2
-        messages = self._import_export(export_root, self.source.id)
+        messages = self._import_export(self.export_root, self.source.id)
 
         assert snapshot() == before
         assert messages == [
