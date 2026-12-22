@@ -15,6 +15,7 @@ import ddt
 import pytest
 from django.conf import settings
 from django.core.files.storage import storages
+from django.db.models import Q
 from django.test.client import Client
 from django.test.utils import override_settings
 from openedx_catalog import api as catalog_api
@@ -37,7 +38,7 @@ from xmodule.modulestore.django import modulestore
 from xmodule.modulestore.tests.django_utils import ModuleStoreTestCase
 from xmodule.modulestore.tests.factories import BlockFactory, CourseFactory
 from xmodule.modulestore.xml_exporter import export_course_to_xml
-from xmodule.modulestore.xml_importer import import_course_from_xml
+from xmodule.modulestore.xml_importer import CourseImportManager, import_course_from_xml
 
 TEST_DATA_CONTENTSTORE = copy.deepcopy(settings.CONTENTSTORE)
 TEST_DATA_CONTENTSTORE['DOC_STORE_CONFIG']['db'] = 'test_xcontent_%s' % uuid4().hex  # noqa: UP031
@@ -416,10 +417,13 @@ class CompetencyCriteriaImportHookTest(ModuleStoreTestCase):
 
     def test_an_error_from_the_criteria_import_fails_the_course_import(self, mock_import):
         # ValueError, because the tags import's try/except in run_imports would log and swallow it.
+        # post_course_import isn't called, which also shows the criteria import runs before it.
         mock_import.side_effect = ValueError('boom')
         target_id = self.store.make_course_key('edX', 'criteria_destination', '2026_Run')
-        with pytest.raises(ValueError, match='boom'):
-            self._import_course_with_criteria_file(target_id, b'{"version": 1, "competencies": []}')
+        with patch.object(CourseImportManager, 'post_course_import') as mock_post_course_import:
+            with pytest.raises(ValueError, match='boom'):
+                self._import_course_with_criteria_file(target_id, b'{"version": 1, "competencies": []}')
+        mock_post_course_import.assert_not_called()
 
 
 @override_settings(CONTENTSTORE=TEST_DATA_CONTENTSTORE, SEARCH_ENGINE=None)
@@ -444,10 +448,10 @@ class CompetencyCriteriaImportTest(ModuleStoreTestCase):
         """
         Create a source course with two rules on its two sequentials, export it, and return the export's root.
 
-        Sets `self.source`, `self.tag` and `self.sequentials`.
+        Sets `self.source`, `self.source_run`, `self.tag` and `self.sequentials`.
         """
         self.source = CourseFactory.create(org='CriteriaOrg', number='source', run='2026_Run')
-        self._create_course_with_run(self.source)
+        self.source_run = self._create_course_with_run(self.source)
         chapter = BlockFactory.create(parent_location=self.source.location, category='chapter')
         self.sequentials = [
             BlockFactory.create(parent_location=chapter.location, category='sequential') for _ in range(2)
@@ -493,6 +497,24 @@ class CompetencyCriteriaImportTest(ModuleStoreTestCase):
         destination = CourseFactory.create(org='CriteriaOrg', number='destination', run='2026_Run')
         destination_run = self._create_course_with_run(destination)
 
+        def source_snapshot():
+            return (
+                list(CompetencyCriterion.objects.filter(group__parent__course=self.source_run).order_by('pk').values()),
+                list(
+                    CompetencyCriteriaGroup.objects.filter(
+                        Q(course=self.source_run) | Q(parent__course=self.source_run)
+                    ).order_by('pk').values()
+                ),
+                list(
+                    ObjectTag.objects.filter(object_id__in=[str(s.location) for s in self.sequentials])
+                    .order_by('pk')
+                    .values_list('id', 'archived')
+                ),
+            )
+
+        before = source_snapshot()
+        assert len(before[0]) == 2
+
         messages = self._import_export(self.export_root, destination.id)
 
         rules = CompetencyCriterion.objects.filter(group__parent__course=destination_run).order_by(
@@ -507,6 +529,7 @@ class CompetencyCriteriaImportTest(ModuleStoreTestCase):
             for sequential in self.sequentials
         )
         assert len({c.group_id for c in rules}) == 1
+        assert source_snapshot() == before
         assert messages == [
             f'Imported competency criteria into {destination.id}: created 1 groups below the course level and 2 rules, '
             'skipped 0 competencies.',
@@ -520,7 +543,7 @@ class CompetencyCriteriaImportTest(ModuleStoreTestCase):
                 list(CompetencyCriterion.objects.order_by('pk').values()),
                 list(CompetencyCriteriaGroup.objects.order_by('pk').values()),
                 list(
-                    ObjectTag.objects.filter(object_id__in=sequential_ids).order_by('pk').values_list('id', flat=True)
+                    ObjectTag.objects.filter(object_id__in=sequential_ids).order_by('pk').values_list('id', 'archived')
                 ),
             )
 
