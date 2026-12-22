@@ -555,8 +555,7 @@ class ImportManager:
                 except ValueError as e:
                     logging.info(f'Course import {dest_id}: {str(e)}')
 
-            # Kept outside the tags.csv try/except so an error here fails the import, and outside any
-            # database transaction because openedx-core uses a durable one per competency.
+            # Kept outside the tags.csv try/except, so an error here fails the import.
             self.import_competency_criteria(data_path, dest_id)
             self.post_course_import(dest_id)
             yield courselike
@@ -689,10 +688,10 @@ class CourseImportManager(ImportManager):
 
     def import_competency_criteria(self, data_path, dest_id):
         """
-        Passes the raw bytes of the export's competency criteria file to openedx-core.
+        Imports the export's competency criteria into the destination course.
 
-        Does nothing, and logs nothing, if the export has no such file. Any error from
-        openedx-core propagates and fails the course import.
+        Does nothing, and logs nothing, if the export has no criteria file. openedx-core
+        decides what to create, and any error from it propagates and fails the course import.
 
         openedx-core imports each competency in its own durable transaction, so the course
         import must not run inside a database transaction.
@@ -797,6 +796,9 @@ class LibraryImportManager(ImportManager):
 def import_course_from_xml(*args, **kwargs):
     """
     Thin wrapper for the Course Import Manager. See ImportManager for details.
+
+    Must not be called inside a database transaction, other than a test case's: openedx-core
+    imports each competency's criteria in its own durable transaction.
     """
     manager = CourseImportManager(*args, **kwargs)
     return list(manager.run_imports())

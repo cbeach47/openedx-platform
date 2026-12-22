@@ -46,8 +46,8 @@ class CourseImportExportViewMixin(DeveloperErrorViewMixin):
             raise AuthenticationFailed
 
 
-# With eager Celery the import task runs in this request and must not run in a transaction
-# (openedx-core's competency criteria import can't).
+# With eager Celery the import task runs inside this request, so the request must not be a transaction:
+# see CourseImportManager.import_competency_criteria.
 @method_decorator(transaction.non_atomic_requests, name='dispatch')
 class CourseImportView(CourseImportExportViewMixin, GenericAPIView):
     """
