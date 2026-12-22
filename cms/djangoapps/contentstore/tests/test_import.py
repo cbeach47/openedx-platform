@@ -5,15 +5,29 @@ Tests for import_course_from_xml using the mongo modulestore.
 
 
 import copy
+import shutil
+import tempfile
 from unittest import skip
 from unittest.mock import patch
 from uuid import uuid4
 
 import ddt
+import pytest
 from django.conf import settings
 from django.core.files.storage import storages
+from django.db.models import Q
 from django.test.client import Client
 from django.test.utils import override_settings
+from openedx_catalog import api as catalog_api
+from openedx_learning.api import (
+    COMPETENCY_CRITERIA_FILE_NAME,
+    associate_competency_criterion,
+    create_competency_taxonomy,
+)
+from openedx_learning.models_api import CompetencyCriteriaGroup, CompetencyCriterion, RuleType
+from openedx_tagging.api import add_tag_to_taxonomy
+from openedx_tagging.models import ObjectTag
+from path import Path as path
 from storages.backends.s3boto3 import S3Boto3Storage
 
 from common.djangoapps.util.storage import resolve_storage_backend
@@ -22,7 +36,9 @@ from xmodule.exceptions import NotFoundError
 from xmodule.modulestore import ModuleStoreEnum
 from xmodule.modulestore.django import modulestore
 from xmodule.modulestore.tests.django_utils import ModuleStoreTestCase
-from xmodule.modulestore.xml_importer import import_course_from_xml
+from xmodule.modulestore.tests.factories import BlockFactory, CourseFactory
+from xmodule.modulestore.xml_exporter import export_course_to_xml
+from xmodule.modulestore.xml_importer import CourseImportManager, import_course_from_xml
 
 TEST_DATA_CONTENTSTORE = copy.deepcopy(settings.CONTENTSTORE)
 TEST_DATA_CONTENTSTORE['DOC_STORE_CONFIG']['db'] = 'test_xcontent_%s' % uuid4().hex  # noqa: UP031
@@ -360,3 +376,184 @@ class ContentStoreImportTest(ModuleStoreTestCase):
         )
         self.assertEqual(storage.__class__.__name__, S3Boto3Storage.__name__)  # noqa: PT009
         self.assertEqual(storage.bucket_name, "bucket_name_test")  # noqa: PT009
+
+
+@override_settings(CONTENTSTORE=TEST_DATA_CONTENTSTORE, SEARCH_ENGINE=None)
+@patch('xmodule.modulestore.xml_importer.import_competency_criteria_for_course')
+class CompetencyCriteriaImportHookTest(ModuleStoreTestCase):
+    """
+    Tests that the course import passes the export's competency criteria file to openedx-core.
+    """
+
+    def _import_course_with_criteria_file(self, target_id, contents):
+        """
+        Import a copy of test_import_course that has `contents` as its competency criteria file, or none if None.
+        """
+        data_root = path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, data_root, ignore_errors=True)
+        shutil.copytree(path(TEST_DATA_DIR) / 'test_import_course', data_root / 'test_import_course')
+        if contents is not None:
+            (data_root / 'test_import_course' / COMPETENCY_CRITERIA_FILE_NAME).write_bytes(contents)
+        import_course_from_xml(
+            self.store,
+            self.user.id,
+            data_root,
+            ['test_import_course'],
+            target_id=target_id,
+            create_if_not_present=True,
+            do_import_static=False,
+        )
+
+    def test_criteria_file_is_passed_with_the_destination_key(self, mock_import):
+        target_id = self.store.make_course_key('edX', 'criteria_destination', '2026_Run')  # not the source's key
+        contents = b'{"version": 1, "competencies": []}'
+        self._import_course_with_criteria_file(target_id, contents)
+        mock_import.assert_called_once_with(target_id, contents)
+
+    def test_no_criteria_file_means_no_call(self, mock_import):
+        target_id = self.store.make_course_key('edX', 'criteria_destination', '2026_Run')
+        self._import_course_with_criteria_file(target_id, None)
+        mock_import.assert_not_called()
+
+    def test_an_error_from_the_criteria_import_fails_the_course_import(self, mock_import):
+        # ValueError, because the tags import's try/except in run_imports would log and swallow it.
+        # post_course_import isn't called, which also shows the criteria import runs before it.
+        mock_import.side_effect = ValueError('boom')
+        target_id = self.store.make_course_key('edX', 'criteria_destination', '2026_Run')
+        with patch.object(CourseImportManager, 'post_course_import') as mock_post_course_import:
+            with pytest.raises(ValueError, match='boom'):
+                self._import_course_with_criteria_file(target_id, b'{"version": 1, "competencies": []}')
+        mock_post_course_import.assert_not_called()
+
+
+@override_settings(CONTENTSTORE=TEST_DATA_CONTENTSTORE, SEARCH_ENGINE=None)
+class CompetencyCriteriaImportTest(ModuleStoreTestCase):
+    """
+    Tests that a course export's competency criteria come back through the real course import, without mocking
+    the criteria import.
+    """
+    RULE_PAYLOAD = {'op': 'gte', 'value': 0.75, 'scale': 'percent'}
+
+    def setUp(self):
+        super().setUp()
+        self.export_root = self._export_source_course()
+
+    def _create_course_with_run(self, course):
+        """
+        Create the CourseRun row that signals would create, as they are disabled in ModuleStoreTestCase.
+        """
+        return catalog_api.create_course_run_for_modulestore_course_with(course.id, title=course.display_name)
+
+    def _export_source_course(self):
+        """
+        Create a source course with two rules on its two sequentials, export it, and return the export's root.
+
+        Sets `self.source`, `self.source_run`, `self.tag` and `self.sequentials`.
+        """
+        self.source = CourseFactory.create(org='CriteriaOrg', number='source', run='2026_Run')
+        self.source_run = self._create_course_with_run(self.source)
+        chapter = BlockFactory.create(parent_location=self.source.location, category='chapter')
+        self.sequentials = [
+            BlockFactory.create(parent_location=chapter.location, category='sequential') for _ in range(2)
+        ]
+        taxonomy = create_competency_taxonomy(name='Competencies')
+        self.tag = add_tag_to_taxonomy(taxonomy, 'Critical Thinking')
+        first = associate_competency_criterion(
+            self.tag.id,
+            str(self.sequentials[0].location),
+            rule_type_override=RuleType.GRADE,
+            rule_payload_override=self.RULE_PAYLOAD,
+        )
+        associate_competency_criterion(
+            self.tag.id,
+            str(self.sequentials[1].location),
+            group_id=first.group_id,
+            rule_type_override=RuleType.GRADE,
+            rule_payload_override=self.RULE_PAYLOAD,
+        )
+        export_root = path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, export_root, ignore_errors=True)
+        export_course_to_xml(self.store, contentstore(), self.source.id, export_root, 'exported')
+        return export_root
+
+    def _import_export(self, export_root, target_id):
+        """
+        Import the export into the course `target_id`, and return the messages the criteria import logged.
+        """
+        with self.assertLogs('openedx_learning.applets.cbe.api', 'INFO') as logs:
+            import_course_from_xml(
+                self.store,
+                self.user.id,
+                export_root,
+                ['exported'],
+                target_id=target_id,
+                create_if_not_present=True,
+                do_import_static=False,
+            )
+        return [record.getMessage() for record in logs.records]
+
+    def test_import_into_a_new_course_run_adds_its_rules(self):
+        # An empty course with its own CourseRun, the state Studio leaves after "New course".
+        destination = CourseFactory.create(org='CriteriaOrg', number='destination', run='2026_Run')
+        destination_run = self._create_course_with_run(destination)
+
+        def source_snapshot():
+            return (
+                list(CompetencyCriterion.objects.filter(group__parent__course=self.source_run).order_by('pk').values()),
+                list(
+                    CompetencyCriteriaGroup.objects.filter(
+                        Q(course=self.source_run) | Q(parent__course=self.source_run)
+                    ).order_by('pk').values()
+                ),
+                list(
+                    ObjectTag.objects.filter(object_id__in=[str(s.location) for s in self.sequentials])
+                    .order_by('pk')
+                    .values_list('id', 'archived')
+                ),
+            )
+
+        before = source_snapshot()
+        assert len(before[0]) == 2
+
+        messages = self._import_export(self.export_root, destination.id)
+
+        rules = CompetencyCriterion.objects.filter(group__parent__course=destination_run).order_by(
+            'object_tag__object_id'
+        )
+        assert [(c.object_tag.object_id, c.rule_type_override, c.rule_payload_override) for c in rules] == sorted(
+            (
+                str(destination.id.make_usage_key('sequential', sequential.location.block_id)),
+                'Grade',
+                self.RULE_PAYLOAD,
+            )
+            for sequential in self.sequentials
+        )
+        assert len({c.group_id for c in rules}) == 1
+        assert source_snapshot() == before
+        assert messages == [
+            f'Imported competency criteria into {destination.id}: created 1 groups below the course level and 2 rules, '
+            'skipped 0 competencies.',
+        ]
+
+    def test_reimporting_its_own_export_keeps_the_rules(self):
+        sequential_ids = [str(sequential.location) for sequential in self.sequentials]
+
+        def snapshot():
+            return (
+                list(CompetencyCriterion.objects.order_by('pk').values()),
+                list(CompetencyCriteriaGroup.objects.order_by('pk').values()),
+                list(
+                    ObjectTag.objects.filter(object_id__in=sequential_ids).order_by('pk').values_list('id', 'archived')
+                ),
+            )
+
+        before = snapshot()
+        assert len(before[0]) == 2
+        messages = self._import_export(self.export_root, self.source.id)
+
+        assert snapshot() == before
+        assert messages == [
+            f'Competency {self.tag.external_id!r} has no rule to import into {self.source.id}.',
+            f'Imported competency criteria into {self.source.id}: created 0 groups below the course level and 0 rules, '
+            'skipped 0 competencies.',
+        ]

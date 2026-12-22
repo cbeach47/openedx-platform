@@ -8,6 +8,8 @@ import os
 from uuid import uuid4
 
 from django.core.files import File
+from django.db import transaction
+from django.utils.decorators import method_decorator
 from edx_django_utils.monitoring import set_custom_attribute, set_custom_attributes_for_course_key
 from rest_framework import status
 from rest_framework.exceptions import AuthenticationFailed
@@ -44,6 +46,9 @@ class CourseImportExportViewMixin(DeveloperErrorViewMixin):
             raise AuthenticationFailed
 
 
+# With eager Celery the import task runs inside this request, so the request must not be a transaction:
+# see CourseImportManager.import_competency_criteria.
+@method_decorator(transaction.non_atomic_requests, name='dispatch')
 class CourseImportView(CourseImportExportViewMixin, GenericAPIView):
     """
     **Use Case**
